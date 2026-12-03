@@ -1,7 +1,7 @@
 """Build a USearch index from per-shard `.f16bin` files in canonical order.
 
 Two modes:
-  - default: build the index, save to disk as `{suffix}.usearch`.
+  - default: build the index, save to disk as `{suffix}.safegraphs`.
   - `--no-save --ef-search-sweep ef1,ef2,...`: build the index in memory,
     evaluate Recall@k_recall and NDCG@k_ndcg across the ef sweep, append a
     row per ef to `--stats-jsonl`, then drop the index without saving. This
@@ -21,8 +21,12 @@ import struct
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from usearch import Arena, DenseIndex, On
 
 REPO_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -31,6 +35,7 @@ from usearchwiki import (  # noqa: E402
     CollectionShard,
     discover_collection,
 )
+from usearchwiki.finewiki import atomic_output  # noqa: E402
 
 
 def memmap_shard(
@@ -59,15 +64,16 @@ def memmap_shard(
     sliced = np.asarray(full[:, :dimensions_target], dtype=np.float32)
     norms = np.linalg.norm(sliced, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
-    return (sliced / norms).astype(np.float16)
+    np.divide(sliced, norms, out=sliced)
+    return sliced.astype(np.float16)
 
 
 def add_shards(
-    index,
+    index: On[DenseIndex],
     shards: list[CollectionShard],
     dimensions_full: int,
     dimensions_target: int,
-    threads: int,
+    expansion: int,
     log_every: int,
 ) -> int:
     """Stream every shard's vectors into the index. Keys are sequential global
@@ -79,10 +85,11 @@ def add_shards(
     last_log_at = started
     for shard_index, shard in enumerate(shards):
         vectors = memmap_shard(shard, dimensions_full, dimensions_target)
-        keys = np.arange(
+        keys = np.zeros((shard.row_count, 16), dtype=np.uint8)
+        keys[:, 8:].view(">u8")[:, 0] = np.arange(
             shard.row_offset, shard.row_offset + shard.row_count, dtype=np.uint64
         )
-        index.add(keys=keys, vectors=vectors, threads=threads)
+        index.insert(memoryview(keys), memoryview(vectors), expansion_factor=expansion)
         cumulative_rows += shard.row_count
         bytes_added_since_log += vectors.nbytes
         if (shard_index + 1) % log_every == 0 or shard_index == len(shards) - 1:
@@ -104,8 +111,9 @@ def add_shards(
 
 
 def evaluate_and_log(
-    index,
-    args,
+    index: On[DenseIndex],
+    arena: Arena,
+    args: argparse.Namespace,
     shards: list[CollectionShard],
     model_root: Path,
     dimensions_full: int,
@@ -117,34 +125,34 @@ def evaluate_and_log(
     and append one JSONL row per ef to `args.stats_jsonl`. Uses the eval
     helpers from `eval_recall` (gather queries, gather GT, metrics_at_k).
     """
-    from eval_recall import gather_ground_truth, gather_query_vectors
+    from eval_recall import gather_ground_truth, gather_query_vectors, search_top
 
     rng = np.random.default_rng(args.seed)
-    query_ids = np.sort(
-        rng.choice(total_vectors, size=args.num_queries, replace=False)
-    ).astype(np.int64)
+    query_ids = np.sort(rng.choice(total_vectors, size=args.num_queries, replace=False)).astype(
+        np.int64
+    )
     query_vectors_full = gather_query_vectors(shards, dimensions_full, query_ids)
     if target_dim != dimensions_full:
         query_vectors = np.asarray(query_vectors_full[:, :target_dim], dtype=np.float32)
         norms = np.linalg.norm(query_vectors, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
-        query_vectors = (query_vectors / norms).astype(np.float16)
+        np.divide(query_vectors, norms, out=query_vectors)
+        query_vectors = query_vectors.astype(np.float16)
     else:
         query_vectors = query_vectors_full
 
     expected_keys = gather_ground_truth(
-        model_root, args.output_suffix, shards, query_ids, args.k_ndcg
+        model_root, args.output_suffix, shards, query_ids, max(args.k_recall, args.k_ndcg)
     )
 
     ef_values = [int(x) for x in args.ef_search_sweep.split(",") if x.strip()]
     print(
-        f"sweeping ef_search over {ef_values} "
-        f"(recall@{args.k_recall}, ndcg@{args.k_ndcg}) ...",
+        f"sweeping ef_search over {ef_values} (recall@{args.k_recall}, ndcg@{args.k_ndcg}) ...",
         flush=True,
     )
     print(
-        f"{'ef_search':>10}  {'recall@'+str(args.k_recall):>12}  "
-        f"{'ndcg@'+str(args.k_ndcg):>12}  {'recall q/s':>12}  {'ndcg q/s':>12}",
+        f"{'ef_search':>10}  {'recall@' + str(args.k_recall):>12}  "
+        f"{'ndcg@' + str(args.k_ndcg):>12}  {'recall q/s':>12}  {'ndcg q/s':>12}",
         flush=True,
     )
 
@@ -152,25 +160,8 @@ def evaluate_and_log(
     rows = []
     build_rate = total_vectors / max(build_seconds, 1e-3)
     index_bytes_estimate = (
-        total_vectors * target_dim * 2
-        + total_vectors * args.connectivity * 4 * 2
+        total_vectors * target_dim * 2 + total_vectors * args.connectivity * 4 * 2
     )
-
-    def search_top(count: int) -> tuple[np.ndarray, float]:
-        started = time.monotonic()
-        results = index.search(query_vectors, count=count, threads=args.threads)
-        elapsed = time.monotonic() - started
-        raw_keys = np.asarray(results.keys, dtype=np.int64)
-        target = count - 1
-        actual = np.empty((args.num_queries, target), dtype=np.int64)
-        for row in range(args.num_queries):
-            without_self = raw_keys[row][raw_keys[row] != query_ids[row]][:target]
-            if without_self.shape[0] < target:
-                actual[row] = -1
-                actual[row, : without_self.shape[0]] = without_self
-            else:
-                actual[row] = without_self
-        return actual, elapsed
 
     expected_recall = expected_keys[:, : args.k_recall]
     expected_ndcg = expected_keys[:, : args.k_ndcg]
@@ -178,24 +169,23 @@ def evaluate_and_log(
     idcg = float(discount.sum())
 
     for ef in ef_values:
-        index.expansion_search = ef
-        actual_recall, elapsed_recall = search_top(args.k_recall + 1)
-        membership_recall = (
-            actual_recall[:, :, None] == expected_recall[:, None, :]
-        ).any(axis=2)
+        actual_recall, elapsed_recall = search_top(
+            index, arena, query_vectors, query_ids, args.k_recall, ef
+        )
+        membership_recall = (actual_recall[:, :, None] == expected_recall[:, None, :]).any(axis=2)
         recall = float(membership_recall.sum(axis=1).mean()) / args.k_recall
 
-        actual_ndcg, elapsed_ndcg = search_top(args.k_ndcg + 1)
-        membership_ndcg = (
-            actual_ndcg[:, :, None] == expected_ndcg[:, None, :]
-        ).any(axis=2)
+        actual_ndcg, elapsed_ndcg = search_top(
+            index, arena, query_vectors, query_ids, args.k_ndcg, ef
+        )
+        membership_ndcg = (actual_ndcg[:, :, None] == expected_ndcg[:, None, :]).any(axis=2)
         dcg = (membership_ndcg * discount).sum(axis=1)
         ndcg = float((dcg / idcg).mean())
 
         rate_recall = args.num_queries / max(elapsed_recall, 1e-3)
         rate_ndcg = args.num_queries / max(elapsed_ndcg, 1e-3)
         print(
-            f"{ef:>10}  {recall*100:>11.4f}%  {ndcg*100:>11.4f}%  "
+            f"{ef:>10}  {recall * 100:>11.4f}%  {ndcg * 100:>11.4f}%  "
             f"{rate_recall:>12,.0f}  {rate_ndcg:>12,.0f}",
             flush=True,
         )
@@ -237,7 +227,7 @@ def evaluate_and_log(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", default="/home/ubuntu/USearchWiki")
+    parser.add_argument("--output", type=Path, default=Path.cwd(), help="embedding collection root")
     parser.add_argument(
         "--model-subdir",
         required=True,
@@ -253,7 +243,7 @@ def main() -> None:
         "--output-index",
         type=Path,
         default=None,
-        help="destination .usearch file (defaults to {output}/{model-subdir}/{suffix}.usearch)",
+        help="destination .safegraphs file (defaults to {output}/{model-subdir}/{suffix}.safegraphs)",
     )
     parser.add_argument(
         "--threads",
@@ -271,13 +261,13 @@ def main() -> None:
         "--expansion-add",
         type=int,
         default=256,
-        help="HNSW efConstruction; bumped from 128 to chase >=99% recall@10",
+        help="candidate expansion during graph construction",
     )
     parser.add_argument(
         "--metric",
         default="cos",
         choices=["cos", "ip", "l2sq"],
-        help="similarity metric; cos is right for L2-normalized embeddings",
+        help="angular distance, inner product, or Euclidean distance",
     )
     parser.add_argument(
         "--dtype",
@@ -300,7 +290,7 @@ def main() -> None:
     parser.add_argument(
         "--no-save",
         action="store_true",
-        help="build the index in memory and drop it; do not write `{suffix}.usearch`. "
+        help="build the index in memory and drop it; do not write `{suffix}.safegraphs`. "
         "Useful for the Matryoshka quality sweep where indexes are evaluated then thrown away.",
     )
     parser.add_argument(
@@ -315,15 +305,15 @@ def main() -> None:
     parser.add_argument(
         "--stats-jsonl",
         type=Path,
-        default=Path("/home/ubuntu/wikiverse-data/logs/index-stats.jsonl"),
+        default=Path("index-stats.jsonl"),
         help="JSONL file to append per-ef sweep rows to (only used with --ef-search-sweep)",
     )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    from usearch.index import Index  # local import: heavy dependency
+    from usearch import Arena, DenseIndex, DenseMetric, Executor, Scalar
 
-    model_root = Path(args.output) / args.model_subdir
+    model_root = args.output / args.model_subdir
     print(f"discovering shards under {model_root} ...", flush=True)
     started = time.monotonic()
     shards = discover_collection(model_root, args.output_suffix)
@@ -341,14 +331,18 @@ def main() -> None:
         flush=True,
     )
 
-    if args.truncate_dim and args.truncate_dim != dimensions:
-        if args.truncate_dim > dimensions:
-            raise SystemExit(
-                f"--truncate-dim {args.truncate_dim} > native {dimensions}"
-            )
-        target_dim = args.truncate_dim
-    else:
-        target_dim = dimensions
+    target_dim = args.truncate_dim or dimensions
+    if not 1 <= target_dim <= dimensions:
+        parser.error(f"--truncate-dim must be between 0 and {dimensions}")
+    if args.log_every < 1:
+        parser.error("--log-every must be positive")
+    metric = {"cos": DenseMetric.ANGULAR, "ip": DenseMetric.INNER, "l2sq": DenseMetric.EUCLIDEAN}[
+        args.metric
+    ]
+    try:
+        quantization = Scalar[args.dtype.upper()]
+    except KeyError:
+        parser.error(f"unknown USearch dtype: {args.dtype}")
 
     print(
         f"opening USearch index "
@@ -358,23 +352,21 @@ def main() -> None:
         f"truncated_from={dimensions if target_dim != dimensions else None})",
         flush=True,
     )
-    index = Index(
-        ndim=target_dim,
-        metric=args.metric,
-        dtype=args.dtype,
-        connectivity=args.connectivity,
-        expansion_add=args.expansion_add,
-        multi=False,
+    executor = Executor.for_ram(args.threads)
+    index = DenseIndex.init_ram(
+        target_dim, metric, quantization, connectivity=args.connectivity, values_per_key=1
     )
+    bound = index.on(executor)
 
     print("streaming shards into index ...", flush=True)
     started = time.monotonic()
+    bound.reserve(total_vectors)
     added = add_shards(
-        index=index,
+        index=bound,
         shards=shards,
         dimensions_full=dimensions,
         dimensions_target=target_dim,
-        threads=args.threads,
+        expansion=args.expansion_add,
         log_every=args.log_every,
     )
     build_seconds = time.monotonic() - started
@@ -387,7 +379,8 @@ def main() -> None:
 
     if args.ef_search_sweep.strip():
         evaluate_and_log(
-            index=index,
+            index=bound,
+            arena=Arena(executor),
             args=args,
             shards=shards,
             model_root=model_root,
@@ -401,11 +394,12 @@ def main() -> None:
         output_index_path = (
             args.output_index
             if args.output_index is not None
-            else model_root / f"{args.output_suffix}.usearch"
+            else model_root / f"{args.output_suffix}.safegraphs"
         )
         output_index_path.parent.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
-        index.save(str(output_index_path))
+        with atomic_output(output_index_path) as temporary:
+            bound.save(temporary)
         elapsed_save = time.monotonic() - started
         file_size_gb = output_index_path.stat().st_size / 1e9
         print(

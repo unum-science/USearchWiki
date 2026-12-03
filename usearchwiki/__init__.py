@@ -1,6 +1,17 @@
 """Readers for USearchWiki: the published document shards, and the FineWiki sources they came from."""
 
-from usearchwiki.dataset import Document, Section, WikiDataset, WikiKey, civil_from_days
+from usearchwiki.dataset import (
+    Document,
+    GraphModel,
+    GraphResidency,
+    SearchHit,
+    Section,
+    VectorModel,
+    VectorPart,
+    WikiDataset,
+    WikiKey,
+    civil_from_days,
+)
 from usearchwiki.finewiki import (
     CollectionShard,
     DType,
@@ -19,8 +30,13 @@ __all__ = [
     "CollectionShard",
     "DType",
     "Document",
+    "GraphModel",
+    "GraphResidency",
+    "SearchHit",
     "Section",
     "Shard",
+    "VectorModel",
+    "VectorPart",
     "WikiDataset",
     "WikiKey",
     "civil_from_days",

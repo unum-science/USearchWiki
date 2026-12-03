@@ -16,13 +16,27 @@ from __future__ import annotations
 
 import bisect
 import datetime
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import accumulate
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
+import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+if TYPE_CHECKING:
+    from usearch.lib import Arena, DenseIndex, Executor
+
+type GraphModel = Literal["gte", "qwen", "arctic"]
+type GraphResidency = Literal["ram", "nvme", "vram"]
+type VectorModel = GraphModel | Literal["nomic"]
+type VectorPart = Literal["body", "title"]
+type SearchHit = tuple[WikiKey, float]
 
 ENTITY_COLLECTION = 0xFFFF
 """The `collection` field of a Wikidata entity key, whose `page` field is then the QID number."""
@@ -189,7 +203,9 @@ class WikiDataset:
         self.folder = folder
         self.collections = collections
         self.stems = _stems(folder / "parquet")
-        self._graphs: dict[tuple[str, str], object] = {}
+        self._starts = [first for first, _, _ in self.stems]
+        self._graphs: dict[tuple[GraphModel, GraphResidency], DenseIndex] = {}
+        self._executors: dict[GraphResidency, Executor] = {}
 
     @staticmethod
     def open(folder: str | Path) -> WikiDataset:
@@ -204,21 +220,42 @@ class WikiDataset:
 
     def _rows(self, suffix: str, first: int, count: int, columns: list[str] | None) -> pa.Table:
         """Rows `[first, first + count)` of the `suffix` files, reading only the row groups they touch."""
+        if count <= 0:
+            raise ValueError("count must be positive")
         pieces = []
-        index = bisect.bisect_right([stem_first for stem_first, _, _ in self.stems], first) - 1
+        index = bisect.bisect_right(self._starts, first) - 1
         while count > 0:
+            if not 0 <= index < len(self.stems):
+                raise IndexError(f"row {first} is outside the local shards")
             stem_first, stem_end, path = self.stems[index]
-            file = pq.ParquetFile(path.with_name(path.name.replace(".parquet", suffix)))
-            start, end = first - stem_first, min(first - stem_first + count, stem_end - stem_first)
-            group_rows = file.metadata.row_group(0).num_rows
-            groups = list(range(start // group_rows, (end - 1) // group_rows + 1))
-            table = file.read_row_groups(groups, columns=columns)
-            pieces.append(table.slice(start - groups[0] * group_rows, end - start))
+            if first < stem_first or first >= stem_end:
+                raise IndexError(f"row {first} is outside the local shards")
+            with pq.ParquetFile(path.with_suffix(suffix)) as file:
+                group_starts = list(
+                    accumulate(
+                        (
+                            file.metadata.row_group(group).num_rows
+                            for group in range(file.num_row_groups)
+                        ),
+                        initial=0,
+                    )
+                )
+                start = first - stem_first
+                end = min(start + count, stem_end - stem_first, group_starts[-1])
+                if end <= start:
+                    raise IndexError(f"row {first} is outside the local shards")
+                first_group = bisect.bisect_right(group_starts, start) - 1
+                last_group = bisect.bisect_left(group_starts, end)
+                table = file.read_row_groups(range(first_group, last_group), columns=columns)
+                pieces.append(table.slice(start - group_starts[first_group], end - start))
             first, count, index = first + end - start, count - (end - start), index + 1
-        return pa.concat_tables(pieces)
+        return pieces[0] if len(pieces) == 1 else pa.concat_tables(pieces)
 
     def document(self, row: int) -> Document:
-        cells = self._rows(".parquet", row, 1, None).to_pylist()[0]
+        return self._document(row, self._rows(".parquet", row, 1, None).to_pylist()[0])
+
+    @staticmethod
+    def _document(row: int, cells: dict[str, Any]) -> Document:
         utf8 = (cells["text"] or "").encode()
         return Document(
             row=row,
@@ -254,17 +291,49 @@ class WikiDataset:
         )
 
     def find(self, key: WikiKey | bytes) -> Document | None:
-        """The document holding `key`, scanning the key columns of the stems."""
-        raw = (key.article if isinstance(key, WikiKey) else WikiKey.decode(key).article).encode()
-        for first, _, path in self.stems:
-            index = pc.index(
-                pq.read_table(path, columns=["key"])["key"], pa.scalar(raw, pa.binary(16))
-            ).as_py()
-            if index >= 0:
-                return self.document(first + index)
-        return None
+        """Read the document holding `key`, if its shard is available locally."""
+        matches = self.lookup([key], columns=None)
+        return self._document(*next(iter(matches.values()))) if matches else None
 
-    def vectors(self, model: str, first: int, count: int, part: str = "body") -> np.ndarray:
+    def lookup(
+        self, keys: Iterable[WikiKey | bytes], *, columns: Sequence[str] | None = ("title", "url")
+    ) -> dict[WikiKey, tuple[int, dict[str, Any]]]:
+        """Resolve document keys to local row addresses and projected fields in one scan."""
+        pending = {
+            (key if isinstance(key, WikiKey) else WikiKey.decode(key)).article.encode()
+            for key in keys
+        }
+        fields = None if columns is None else list(columns)
+        found: dict[WikiKey, tuple[int, dict[str, Any]]] = {}
+        for first, _, path in self.stems:
+            if not pending:
+                break
+            with pq.ParquetFile(path) as file:
+                row = first
+                wanted = pa.array(list(pending), type=file.schema_arrow.field("key").type)
+                for group in range(file.num_row_groups):
+                    identities = file.read_row_group(group, columns=["key"])["key"]
+                    offsets = pc.indices_nonzero(pc.is_in(identities, value_set=wanted))
+                    if len(offsets):
+                        payload = (
+                            file.read_row_group(group, columns=fields).take(offsets).to_pylist()
+                        )
+                        for offset, key, values in zip(
+                            offsets.to_pylist(), pc.take(identities, offsets), payload, strict=True
+                        ):
+                            raw = key.as_py()
+                            if raw in pending:
+                                pending.remove(raw)
+                                found[WikiKey.decode(raw)] = (row + offset, values)
+                        if not pending:
+                            break
+                        wanted = pa.array(list(pending), type=identities.type)
+                    row += len(identities)
+        return found
+
+    def vectors(
+        self, model: VectorModel, first: int, count: int, part: VectorPart = "body"
+    ) -> npt.NDArray[np.float16]:
         """Float16 vectors of documents `[first, first + count)` as a matrix, or of all their sections for `gte`.
 
         The `gte` rows of one document together form its MaxSim query.
@@ -274,52 +343,121 @@ class WikiDataset:
         values = cells.flatten().flatten() if model == "gte" else cells.flatten()
         return values.to_numpy().reshape(-1, DIMENSIONS[model])
 
-    def graph(self, model: str, residency: str = "ram"):
-        """The `.safegraphs` index of a model, loaded into RAM or served from NVMe in place."""
-        import usearch
+    def graph(
+        self, model: GraphModel, residency: GraphResidency = "ram"
+    ) -> tuple[DenseIndex, Executor]:
+        """Open a model's SafeGraphs checkpoint and reuse the executor for its residency."""
+        from usearch.lib import DenseIndex, Executor
 
-        if (model, residency) not in self._graphs:
-            path = self.folder / f"{GRAPHS[model]}.safegraphs"
-            loader = (
-                usearch.DenseIndex.load_ram if residency == "ram" else usearch.DenseIndex.view_nvme
-            )
-            executor = (
-                usearch.Executor.for_ram() if residency == "ram" else usearch.Executor.for_nvme()
-            )
-            self._graphs[model, residency] = (loader(path, executor=executor), executor)
-        return self._graphs[model, residency]
+        index = self._graphs.get((model, residency))
+        executor = self._executors.get(residency)
+        if index is not None and executor is not None:
+            return index, executor
+
+        index_type = cast("type[DenseIndex]", DenseIndex)
+        executor_type = cast("type[Executor]", Executor)
+        path = self.folder / f"{GRAPHS[model]}.safegraphs"
+        match residency:
+            case "ram":
+                executor = executor if executor is not None else executor_type.for_ram()
+                index = index_type.load_ram(path, executor=executor)
+            case "nvme":
+                executor = executor if executor is not None else executor_type.for_nvme()
+                index = index_type.view_nvme(path, executor=executor)
+            case "vram":
+                executor = executor if executor is not None else executor_type.for_vram()
+                index = index_type.load_vram(path, executor=executor)
+            case _:
+                raise ValueError(f"unknown graph residency: {residency}")
+        self._executors[residency] = executor
+        self._graphs[model, residency] = index
+        return index, executor
 
     def search(
         self,
-        model: str,
-        queries: np.ndarray,
+        model: GraphModel,
+        queries: npt.NDArray[np.floating],
         count: int,
         expansion: int = 0,
-        residency: str = "ram",
-    ) -> list[tuple[WikiKey, float]]:
+        residency: GraphResidency = "ram",
+        *,
+        arena: Arena | None = None,
+    ) -> list[SearchHit]:
         """Nearest documents to one query: a single vector, or for `gte` all of a document's section vectors scored by MaxSim."""
-        import usearch
+        query = np.atleast_2d(queries)
+        batch = [query] if model == "gte" else query[:1]
+        hits = self.search_batch(model, batch, count, expansion, residency, arena=arena)
+        return hits[0] if hits else []
+
+    def search_batch(
+        self,
+        model: GraphModel,
+        queries: npt.NDArray[np.floating] | Sequence[npt.NDArray[np.floating]],
+        count: int,
+        expansion: int = 0,
+        residency: GraphResidency = "ram",
+        *,
+        arena: Arena | None = None,
+    ) -> list[list[SearchHit]]:
+        """Search dense rows or GTE section matrices in input order.
+
+        Pass an arena from `graph()`'s executor to reuse native output storage across calls.
+        The returned keys and scores outlive the arena.
+        """
+        if len(queries) == 0:
+            return []
+
+        from usearch.lib import Arena, HostAccess
 
         index, executor = self.graph(model, residency)
-        arena = usearch.Arena(executor)
-        queries = np.ascontiguousarray(np.atleast_2d(queries))
-        if model == "gte":
-            products = index.on(executor).maxsim(
-                queries, len(queries), count, arena, expansion_factor=expansion
-            )
-            keys, scores = products.query(0)
+        arena = arena if arena is not None else Arena(executor)
+        if residency == "vram" and arena.describe().host_access == HostAccess.REFUSED:
+            raise ValueError("search requires a host-readable result arena")
+        bound = index.on(executor)
+        if model != "gte":
+            rows = np.ascontiguousarray(queries)
+            matches = bound.search(memoryview(rows), count, arena, expansion_factor=expansion)
             return [
-                (WikiKey.decode(bytes(key)), float(score))
-                for key, score in zip(np.asarray(keys), np.asarray(scores), strict=True)
+                [(WikiKey.decode(key.bytes), float(distance)) for key, distance in matches[row]]
+                for row in range(len(matches))
             ]
-        matches = index.on(executor).search(queries[:1], count, arena, expansion_factor=expansion)
-        return [(WikiKey.decode(match[0].bytes), float(match[1])) for match in matches[0]]
+
+        groups: dict[int, list[tuple[int, npt.NDArray[np.floating]]]] = defaultdict(list)
+        hits: list[list[SearchHit]] = [[] for _ in queries]
+        for position, query in enumerate(queries):
+            if query.ndim != 2 or query.shape[1] != DIMENSIONS["gte"]:
+                raise ValueError(f"each GTE query must have shape (sections, {DIMENSIONS['gte']})")
+            if len(query):
+                groups[len(query)].append((position, query))
+
+        for section_count, group in groups.items():
+            rows = np.ascontiguousarray(np.concatenate([query for _, query in group]))
+            products = bound.maxsim(
+                memoryview(rows), section_count, count, arena, expansion_factor=expansion
+            )
+            for row, (position, _) in enumerate(group):
+                keys, scores = products.query(row)
+                hits[position] = [
+                    (WikiKey.decode(bytes(key)), float(score))
+                    for key, score in zip(np.asarray(keys), np.asarray(scores), strict=True)
+                ]
+                del keys, scores
+        return hits
 
     def search_like(
-        self, row: int, model: str, count: int, expansion: int = 0
-    ) -> list[tuple[WikiKey, float]]:
+        self,
+        row: int,
+        model: GraphModel,
+        count: int,
+        expansion: int = 0,
+        *,
+        residency: GraphResidency = "ram",
+        arena: Arena | None = None,
+    ) -> list[SearchHit]:
         """Documents nearest to document `row` under `model`, which may include the document itself."""
-        return self.search(model, self.vectors(model, row, 1), count, expansion)
+        return self.search(
+            model, self.vectors(model, row, 1), count, expansion, residency, arena=arena
+        )
 
 
 def main() -> None:

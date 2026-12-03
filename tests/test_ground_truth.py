@@ -18,6 +18,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -156,6 +157,7 @@ def compare_topk(
         )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux CUDA workers")
 def test_synthetic_end_to_end() -> None:
     dimensions = 64
     num_neighbors = 5
@@ -210,6 +212,7 @@ def test_synthetic_end_to_end() -> None:
         print(f"PASS: {total_vectors} queries, k={num_neighbors}, all rows match")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux CUDA workers")
 def test_synthetic_multi_gpu_larger() -> None:
     """Bigger corpus across 4 GPUs with realistic-shaped tiles."""
     dimensions = 256

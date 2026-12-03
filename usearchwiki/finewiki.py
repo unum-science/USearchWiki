@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 import struct
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 import numpy as np
@@ -142,6 +144,15 @@ def load_shard_texts(
         identifiers.append(identifier)
         texts.append(text)
     return identifiers, texts
+
+
+@contextmanager
+def atomic_output(path: Path) -> Iterator[Path]:
+    """Publish a completed file on its destination filesystem."""
+    with TemporaryDirectory(dir=path.parent, prefix=f".{path.name}.") as directory:
+        temporary = Path(directory) / path.name
+        yield temporary
+        temporary.replace(path)
 
 
 def write_bin(path: str | Path, matrix: np.ndarray, dtype: DType) -> None:
