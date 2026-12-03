@@ -33,7 +33,6 @@ from usearchwiki import (
     discover_collection,
 )
 
-
 # region: Common utilities
 
 

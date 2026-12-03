@@ -42,9 +42,9 @@ REPO_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from retrievers import (  # noqa: E402
-    load_maxsim_corpus,
     gt_stripe_dense,
     gt_stripe_maxsim,
+    load_maxsim_corpus,
 )
 from usearchwiki import (  # noqa: E402
     CollectionShard,

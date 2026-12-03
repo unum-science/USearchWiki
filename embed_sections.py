@@ -7,7 +7,7 @@ pylate model once and processes shards as they arrive, so small single-shard
 wikis don't leave 7 GPUs idle.
 
 For each parquet shard a worker:
-  1. Loads articles (text + id).
+  1. Streams the requested text column in article batches.
   2. Per article: finds section char spans, tokenizes ("[D] " + text) once,
      plans windows via `late_chunking`, forwards each window through the
      transformer + projection + L2 normalization, mean-pools the core token
@@ -35,9 +35,11 @@ import os
 import struct
 import sys
 import time
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
@@ -50,10 +52,10 @@ from late_chunking import (  # noqa: E402
     Window,
     find_section_char_spans,
     plan_windows,
-    pool_section_vectors,
     section_token_spans_from_offsets,
 )
 from usearchwiki import Shard, find_snapshot, load_lang  # noqa: E402
+from usearchwiki.finewiki import atomic_output  # noqa: E402
 
 
 def load_pylate_model(model_id: str, device: str, document_length: int):
@@ -133,12 +135,11 @@ def plan_articles_batched(
             )
             for s in char_spans
         ]
-        section_spans = section_token_spans_from_offsets(shifted, list(offsets))
-        if not section_spans:
-            continue
-        windows = plan_windows(token_ids, section_spans, context_limit, margin)
-        per_article_windows[article_index] = windows
-        per_article_n_sections[article_index] = len(section_spans)
+        section_spans = section_token_spans_from_offsets(shifted, offsets)
+        per_article_windows[article_index] = plan_windows(
+            token_ids, section_spans, context_limit, margin
+        )
+        per_article_n_sections[article_index] = len(char_spans)
 
     return per_article_windows, per_article_n_sections
 
@@ -154,7 +155,7 @@ def encode_articles_batch(
     margin: int,
     document_prefix: str,
     max_batch_tokens: int,
-) -> list[np.ndarray]:
+) -> list[npt.NDArray[np.float16]]:
     """Encode a batch of articles into per-article (n_sections, dim) FP16 arrays."""
     embedding_dim = model[1].linear.out_features
 
@@ -166,120 +167,106 @@ def encode_articles_batch(
         margin=margin,
     )
 
-    all_windows: list[tuple[int, int, Window]] = []
-    for article_index, windows in enumerate(per_article_windows):
-        for window_index, window in enumerate(windows):
-            all_windows.append((article_index, window_index, window))
+    all_windows = sorted(
+        (
+            (article, window)
+            for article, windows in enumerate(per_article_windows)
+            for window in windows
+        ),
+        key=lambda item: item[1].length,
+    )
 
-    output_token_arrays: dict[tuple[int, int], np.ndarray] = {}
+    section_offsets = np.cumsum([0, *per_article_n_sections], dtype=np.int64)
+    section_vectors = torch.zeros(
+        (int(section_offsets[-1]), embedding_dim), dtype=torch.float32, device=device
+    )
 
     if all_windows:
-        all_windows.sort(key=lambda triple: triple[2].length)
+        sub_batch: list[tuple[int, Window]] = []
 
-        sub_batch: list[tuple[int, int, Window]] = []
-        sub_batch_max_len = 0
-
-        def flush(sub: list[tuple[int, int, Window]]) -> None:
+        def flush(sub: list[tuple[int, Window]]) -> None:
             if not sub:
                 return
-            wrapped_max = max(triple[2].length for triple in sub) + 2
-            input_ids = torch.full(
-                (len(sub), wrapped_max), pad_id, dtype=torch.long, device=device
-            )
-            attention_mask = torch.zeros(
-                (len(sub), wrapped_max), dtype=torch.long, device=device
-            )
-            for row, (_, _, window) in enumerate(sub):
+            wrapped_max = sub[-1][1].length + 2
+            shape = (len(sub), wrapped_max)
+            input_ids = np.full(shape, pad_id, dtype=np.int64)
+            attention_mask = np.zeros(shape, dtype=np.int64)
+            targets = np.full(shape, -1, dtype=np.int64)
+            for row, (article, window) in enumerate(sub):
                 wrapped = [cls_id] + window.token_ids + [sep_id]
-                input_ids[row, : len(wrapped)] = torch.tensor(
-                    wrapped, dtype=torch.long, device=device
-                )
+                input_ids[row, : len(wrapped)] = wrapped
                 attention_mask[row, : len(wrapped)] = 1
+                for segment in window.core_segments:
+                    start, end = window.core_segment_window_range(segment)
+                    targets[row, start + 1 : end + 1] = (
+                        section_offsets[article] + segment.section_index
+                    )
+            targets = targets.ravel()
+            positions = np.flatnonzero(targets >= 0)
             with torch.inference_mode():
                 hidden = (
                     model[0]
-                    .auto_model(input_ids=input_ids, attention_mask=attention_mask)
+                    .auto_model(
+                        input_ids=torch.as_tensor(input_ids, device=device),
+                        attention_mask=torch.as_tensor(attention_mask, device=device),
+                    )
                     .last_hidden_state
                 )
                 projected = model[1].linear(hidden)
                 normalized = F.normalize(projected, p=2, dim=-1)
-            for row, (article_index, window_index, window) in enumerate(sub):
-                out = (
-                    normalized[row, 1 : 1 + window.length, :]
-                    .to(torch.float32)
-                    .cpu()
-                    .numpy()
+                core = normalized.flatten(0, 1).index_select(
+                    0, torch.as_tensor(positions, device=device)
                 )
-                output_token_arrays[(article_index, window_index)] = out
+                section_vectors.index_add_(
+                    0, torch.as_tensor(targets[positions], device=device), core.float()
+                )
 
-        for triple in all_windows:
-            window = triple[2]
-            wrapped_len = window.length + 2
-            new_max_len = max(sub_batch_max_len, wrapped_len)
-            projected_padded_tokens = (len(sub_batch) + 1) * new_max_len
-            if sub_batch and projected_padded_tokens > max_batch_tokens:
+        for item in all_windows:
+            padded_tokens = (len(sub_batch) + 1) * (item[1].length + 2)
+            if sub_batch and padded_tokens > max_batch_tokens:
                 flush(sub_batch)
                 sub_batch = []
-                sub_batch_max_len = 0
-            sub_batch.append(triple)
-            sub_batch_max_len = max(sub_batch_max_len, wrapped_len)
+            sub_batch.append(item)
         flush(sub_batch)
 
-    section_matrices: list[np.ndarray] = []
-    for article_index, (windows, n_sections) in enumerate(
-        zip(per_article_windows, per_article_n_sections, strict=True)
-    ):
-        if n_sections == 0:
-            section_matrices.append(np.zeros((0, embedding_dim), dtype=np.float16))
-            continue
-        token_outputs = [
-            output_token_arrays[(article_index, window_index)]
-            for window_index in range(len(windows))
-        ]
-        section_matrix = pool_section_vectors(
-            windows=windows,
-            window_token_outputs=token_outputs,
-            n_sections=n_sections,
-            embedding_dim=embedding_dim,
-        )
-        norms = np.linalg.norm(section_matrix, axis=1, keepdims=True)
-        nonzero = norms[:, 0] > 0
-        section_matrix[nonzero] = section_matrix[nonzero] / norms[nonzero]
-        section_matrices.append(section_matrix.astype(np.float16))
-    return section_matrices
+    # Normalizing the sum gives the same direction as normalizing the token mean.
+    sections = section_vectors.cpu().numpy()
+    norms = np.linalg.norm(sections, axis=1, keepdims=True)
+    np.divide(sections, norms, out=sections, where=norms != 0)
+    return list(np.split(sections.astype(np.float16), section_offsets[1:-1])) if texts else []
 
 
 def write_shard_outputs(
     shard_dir: Path,
     stem: str,
     suffix: str,
-    section_matrices: list[np.ndarray],
+    section_matrices: Iterable[npt.NDArray[np.float16]],
     embedding_dim: int,
-) -> None:
+) -> tuple[int, int, int]:
+    """Stream section vectors and offsets, returning article, empty, and section counts."""
     shard_dir.mkdir(parents=True, exist_ok=True)
-    section_counts = [m.shape[0] for m in section_matrices]
-    total_sections = sum(section_counts)
-    cumulative_offsets = np.zeros(len(section_matrices) + 1, dtype=np.int32)
-    cumulative_offsets[1:] = np.cumsum(section_counts, dtype=np.int32)
-
     sections_path = shard_dir / f"{stem}.{suffix}.sections.f16bin"
     offsets_path = shard_dir / f"{stem}.{suffix}.sections.offsets.ibin"
-
-    with open(sections_path.with_suffix(sections_path.suffix + ".tmp"), "wb") as file:
-        file.write(struct.pack("<II", total_sections, embedding_dim))
-        if total_sections > 0:
-            concatenated = (
-                np.vstack(section_matrices)
-                if section_matrices
-                else np.zeros((0, embedding_dim), dtype=np.float16)
-            )
-            file.write(concatenated.tobytes(order="C"))
-    sections_path.with_suffix(sections_path.suffix + ".tmp").rename(sections_path)
-
-    with open(offsets_path.with_suffix(offsets_path.suffix + ".tmp"), "wb") as file:
-        file.write(struct.pack("<II", len(cumulative_offsets), 1))
-        file.write(cumulative_offsets.tobytes(order="C"))
-    offsets_path.with_suffix(offsets_path.suffix + ".tmp").rename(offsets_path)
+    total_sections = articles = empty_articles = 0
+    with (
+        atomic_output(offsets_path) as temporary_offsets,
+        atomic_output(sections_path) as temporary_sections,
+        temporary_sections.open("wb") as vectors,
+        temporary_offsets.open("wb") as offsets,
+    ):
+        vectors.write(struct.pack("<II", 0, embedding_dim))
+        offsets.write(struct.pack("<IIi", 0, 1, 0))
+        for matrix in section_matrices:
+            articles += 1
+            empty_articles += not len(matrix)
+            total_sections += len(matrix)
+            matrix.tofile(vectors)
+            offsets.write(struct.pack("<i", total_sections))
+        vectors.seek(0)
+        vectors.write(struct.pack("<I", total_sections))
+        offsets.seek(0)
+        offsets.write(struct.pack("<I", articles + 1))
+    return articles, empty_articles, total_sections
 
 
 def process_shard(
@@ -298,72 +285,40 @@ def process_shard(
     id_column: str,
     article_batch_size: int,
     max_batch_tokens: int,
-) -> dict:
-    table = pq.read_table(shard.path, columns=[id_column, text_column])
-    ids = table.column(id_column).to_pylist()
-    texts = table.column(text_column).to_pylist()
-
-    section_matrices: list[np.ndarray] = []
-    n_sections_total = 0
-    n_zero = 0
+) -> dict[str, int | float]:
     started = time.monotonic()
-    progress_every = max(article_batch_size, len(ids) // 20)
     embedding_dim = model[1].linear.out_features
 
-    for batch_start in range(0, len(ids), article_batch_size):
-        batch_end = min(batch_start + article_batch_size, len(ids))
-        batch_texts = [t or "" for t in texts[batch_start:batch_end]]
-        try:
-            batch_matrices = encode_articles_batch(
-                texts=batch_texts,
-                model=model,
-                cls_id=cls_id,
-                sep_id=sep_id,
-                pad_id=pad_id,
-                device=device,
-                context_limit=context_limit,
-                margin=margin,
-                document_prefix=document_prefix,
-                max_batch_tokens=max_batch_tokens,
-            )
-        except Exception as exc:
-            print(
-                f"  ! batch [{batch_start},{batch_end}) failed: {exc!r}; "
-                f"emitting zero sections for the batch",
-                flush=True,
-            )
-            batch_matrices = [
-                np.zeros((0, embedding_dim), dtype=np.float16) for _ in batch_texts
-            ]
-        for matrix in batch_matrices:
-            section_matrices.append(matrix)
-            n_sections_total += matrix.shape[0]
-            if matrix.shape[0] == 0:
-                n_zero += 1
-        if batch_end % progress_every < article_batch_size or batch_end == len(ids):
-            elapsed = time.monotonic() - started
-            rate = batch_end / max(elapsed, 1e-3)
-            print(
-                f"    {shard.wikiname}/{shard.stem}: {batch_end}/{len(ids)} articles "
-                f"({rate:.1f} doc/s, {n_sections_total:,} sections so far)",
-                flush=True,
-            )
+    def matrices() -> Iterator[npt.NDArray[np.float16]]:
+        with pq.ParquetFile(shard.path) as source:
+            source.schema_arrow.field(id_column)
+            for batch in source.iter_batches(columns=[text_column], batch_size=article_batch_size):
+                yield from encode_articles_batch(
+                    texts=[text or "" for text in batch.column(0).to_pylist()],
+                    model=model,
+                    cls_id=cls_id,
+                    sep_id=sep_id,
+                    pad_id=pad_id,
+                    device=device,
+                    context_limit=context_limit,
+                    margin=margin,
+                    document_prefix=document_prefix,
+                    max_batch_tokens=max_batch_tokens,
+                )
 
-    elapsed = time.monotonic() - started
-
-    write_shard_outputs(
+    articles, empty, sections = write_shard_outputs(
         shard_dir=output_root / shard.wikiname,
         stem=shard.stem,
         suffix=suffix,
-        section_matrices=section_matrices,
+        section_matrices=matrices(),
         embedding_dim=embedding_dim,
     )
 
     return {
-        "n_articles": len(ids),
-        "n_zero_articles": n_zero,
-        "n_sections_total": n_sections_total,
-        "elapsed_seconds": elapsed,
+        "n_articles": articles,
+        "n_zero_articles": empty,
+        "n_sections_total": sections,
+        "elapsed_seconds": time.monotonic() - started,
     }
 
 
@@ -371,9 +326,7 @@ def worker(gpu_id: int, work_queue, args_dict: dict) -> None:
     """Pin to one GPU, load the model once, drain shards from the queue."""
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
     device = "cuda:0"
-    model = load_pylate_model(
-        args_dict["model_id"], device, args_dict["context_limit"]
-    )
+    model = load_pylate_model(args_dict["model_id"], device, args_dict["context_limit"])
     cls_id = model.tokenizer.cls_token_id
     sep_id = model.tokenizer.sep_token_id
     pad_id = model.tokenizer.pad_token_id
@@ -383,15 +336,7 @@ def worker(gpu_id: int, work_queue, args_dict: dict) -> None:
     n_processed = 0
     n_failed = 0
     started = time.monotonic()
-    while True:
-        try:
-            item = work_queue.get(timeout=5.0)
-        except Exception:
-            print(f"[gpu{gpu_id}] queue idle 5s, exiting", flush=True)
-            break
-        if item is None:
-            break
-        shard: Shard = item
+    for shard in iter(work_queue.get, None):
         try:
             stats = process_shard(
                 shard=shard,
@@ -433,6 +378,8 @@ def worker(gpu_id: int, work_queue, args_dict: dict) -> None:
         f"{n_failed} failed, {elapsed:.0f}s",
         flush=True,
     )
+    if n_failed:
+        raise SystemExit(1)
 
 
 def main() -> None:
@@ -450,11 +397,11 @@ def main() -> None:
     parser.add_argument("--article-batch-size", type=int, default=64)
     parser.add_argument("--max-batch-tokens", type=int, default=131072)
     args = parser.parse_args()
+    if min(args.num_gpus, args.article_batch_size, args.max_batch_tokens) < 1:
+        parser.error("worker and batch sizes must be positive")
 
     snapshot = find_snapshot(args.cache_dir)
-    wiki_names = sorted(
-        d.name for d in (snapshot / "data").iterdir() if d.is_dir()
-    )
+    wiki_names = sorted(d.name for d in (snapshot / "data").iterdir() if d.is_dir())
     print(
         f"discovering shards across {len(wiki_names)} wikis under "
         f"{snapshot.parent.name}/{snapshot.name} ...",
@@ -465,17 +412,12 @@ def main() -> None:
     pending: list[Shard] = []
     skipped = 0
     for wiki_name in wiki_names:
-        try:
-            shards = load_lang(args.cache_dir, wiki_name)
-        except Exception:
-            continue
-        for shard in shards:
+        for shard in load_lang(args.cache_dir, wiki_name):
             existing = (
-                output_root
-                / shard.wikiname
-                / f"{shard.stem}.{args.output_suffix}.sections.f16bin"
+                output_root / shard.wikiname / f"{shard.stem}.{args.output_suffix}.sections.f16bin"
             )
-            if existing.exists():
+            offsets = existing.with_name(f"{shard.stem}.{args.output_suffix}.sections.offsets.ibin")
+            if existing.is_file() and offsets.is_file():
                 skipped += 1
                 continue
             pending.append(shard)
@@ -540,6 +482,8 @@ def main() -> None:
         f"{failed} workers failed",
         flush=True,
     )
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

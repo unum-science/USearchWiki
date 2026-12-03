@@ -22,7 +22,6 @@ file_extensions = {"f16": "f16bin", "f32": "fbin", "i32": "ibin"}
 DType = Literal["f16", "f32", "i32"]
 
 
-
 @dataclass(frozen=True, slots=True)
 class Shard:
     wikiname: str
@@ -49,9 +48,7 @@ class CollectionShard:
     row_count: int
 
 
-def discover_collection(
-    model_root: Path, suffix: str = "body"
-) -> list[CollectionShard]:
+def discover_collection(model_root: Path, suffix: str = "body") -> list[CollectionShard]:
     """Walk an embedding collection's per-shard `.f16bin` files in canonical
     order (sorted wikiname, then sorted shard stem), reading each header to
     capture its row count, and return a list of `CollectionShard`s with
@@ -125,11 +122,12 @@ def iter_articles(
     Empty/null texts pass through as empty string — embedders should write
     zero vectors so row N in .f16bin aligns with parquet row N.
     """
-    table = pq.read_table(shard.path, columns=[id_column, text_column])
-    identifiers = table.column(id_column).to_pylist()
-    texts = table.column(text_column).to_pylist()
-    for identifier, text in zip(identifiers, texts, strict=True):
-        yield str(identifier), text or ""
+    with pq.ParquetFile(shard.path) as file:
+        for batch in file.iter_batches(columns=[id_column, text_column]):
+            identifiers = batch.column(id_column).to_pylist()
+            texts = batch.column(text_column).to_pylist()
+            for identifier, text in zip(identifiers, texts, strict=True):
+                yield str(identifier), text or ""
 
 
 def load_shard_texts(
@@ -138,9 +136,7 @@ def load_shard_texts(
     """Load a whole shard into parallel lists (ids, texts), parquet row order preserved."""
     identifiers: list[str] = []
     texts: list[str] = []
-    for identifier, text in iter_articles(
-        shard, text_column=text_column, id_column=id_column
-    ):
+    for identifier, text in iter_articles(shard, text_column=text_column, id_column=id_column):
         identifiers.append(identifier)
         texts.append(text)
     return identifiers, texts
@@ -163,16 +159,14 @@ def write_bin(path: str | Path, matrix: np.ndarray, dtype: DType) -> None:
     rows, columns = matrix.shape
     with open(path, "wb") as file:
         file.write(struct.pack("<II", rows, columns))
-        file.write(matrix.tobytes(order="C"))
+        matrix.tofile(file)
 
 
 def read_bin(path: str | Path, dtype: DType) -> np.ndarray:
     """Read a 2-D matrix from a binary file with a `uint32 rows, uint32 cols` header."""
     with open(path, "rb") as file:
         rows, columns = struct.unpack("<II", file.read(8))
-        return np.frombuffer(file.read(), dtype=numpy_dtypes[dtype]).reshape(
-            rows, columns
-        )
+        return np.frombuffer(file.read(), dtype=numpy_dtypes[dtype]).reshape(rows, columns)
 
 
 def shard_filename(stem: str, dtype: DType) -> str:

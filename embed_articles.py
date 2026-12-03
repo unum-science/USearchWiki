@@ -8,71 +8,72 @@ Usage:
   python embed_articles.py --cache-dir /path/to/hf-cache --output /path/to/embeddings \\
       --wiki enwiki --model-subdir qwen3-embedding-0.6b --dimensions 1024
 
-For title embeddings, add: --text-column title --output-suffix title --char-cap 256
+For title embeddings, add: --text-column title --output-suffix title --character-cap 256
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import struct
 import time
+from itertools import batched
 from pathlib import Path
 
 import httpx
 import numpy as np
+import numpy.typing as npt
+import pyarrow.parquet as pq
 
-from usearchwiki import Shard, load_lang, load_shard_texts, write_bin
+from usearchwiki import Shard, load_lang
+from usearchwiki.finewiki import atomic_output
 
 
 def select_shards(all_shards: list[Shard], gpu_id: int, world_size: int) -> list[Shard]:
-    return [
-        shard for index, shard in enumerate(all_shards) if index % world_size == gpu_id
-    ]
+    return [shard for index, shard in enumerate(all_shards) if index % world_size == gpu_id]
 
 
 async def embed_texts(
     client: httpx.AsyncClient,
     url: str,
-    texts: list[str],
+    texts: list[str | None],
     batch_size: int,
     concurrency: int,
     character_cap: int,
     dimensions: int,
-) -> tuple[np.ndarray, dict[str, float]]:
+) -> tuple[npt.NDArray[np.float16], dict[str, float]]:
     """Embed `texts` via TEI in input order; empty inputs map to zero rows."""
-    semaphore = asyncio.Semaphore(concurrency)
+    if concurrency < 1:
+        raise ValueError("concurrency must be positive")
     output = np.zeros((len(texts), dimensions), dtype=np.float16)
+    inputs = batched(
+        ((row, text[:character_cap]) for row, text in enumerate(texts) if text), batch_size
+    )
 
-    nonempty_indices = [index for index, text in enumerate(texts) if text]
-    truncated = [texts[index][:character_cap] for index in nonempty_indices]
-    received: list[list[float] | None] = [None] * len(truncated)
-
-    async def submit(start: int) -> None:
-        end = min(start + batch_size, len(truncated))
-        chunk = truncated[start:end]
-        async with semaphore:
+    async def embed_requests() -> None:
+        for chunk in inputs:
+            rows, documents = zip(*chunk, strict=True)
             response = await client.post(
-                url, json={"inputs": chunk, "truncate": True}, timeout=600.0
+                url, json={"inputs": documents, "truncate": True}, timeout=600.0
             )
             response.raise_for_status()
-            vectors = response.json()
-        for offset, vector in enumerate(vectors):
-            received[start + offset] = vector
+            vectors = np.asarray(response.json(), dtype=np.float16)
+            if vectors.shape != (len(rows), dimensions):
+                raise ValueError(
+                    f"TEI returned {vectors.shape} for {len(rows)} × {dimensions} embeddings"
+                )
+            output[list(rows)] = vectors
 
     started = time.monotonic()
-    if truncated:
-        await asyncio.gather(
-            *(submit(index) for index in range(0, len(truncated), batch_size))
-        )
+    async with asyncio.TaskGroup() as workers:
+        for _ in range(concurrency):
+            workers.create_task(embed_requests())
     elapsed = time.monotonic() - started
-
-    for received_index, vector in enumerate(received):
-        output[nonempty_indices[received_index]] = np.asarray(vector, dtype=np.float16)
 
     return output, {
         "embed_seconds": elapsed,
         "n_docs": len(texts),
-        "n_nonempty": len(truncated),
+        "n_nonempty": sum(bool(text) for text in texts),
     }
 
 
@@ -102,9 +103,7 @@ async def run(args: argparse.Namespace) -> None:
 
     async with httpx.AsyncClient() as probe:
         try:
-            response = await probe.get(
-                args.url.rsplit("/", 1)[0] + "/health", timeout=10.0
-            )
+            response = await probe.get(args.url.rsplit("/", 1)[0] + "/health", timeout=10.0)
             response.raise_for_status()
         except Exception as error:
             raise SystemExit(f"TEI not reachable at {args.url}: {error}") from error
@@ -115,42 +114,43 @@ async def run(args: argparse.Namespace) -> None:
             wiki_dir.mkdir(parents=True, exist_ok=True)
             vector_path = wiki_dir / f"{shard.stem}{suffix}.f16bin"
 
-            _identifiers, texts = load_shard_texts(shard, text_column=args.text_column)
-            if not texts:
-                np.zeros((0, args.dimensions), dtype=np.float16).tofile(vector_path)
-                continue
-
-            embeddings, stats = await embed_texts(
-                client,
-                args.url,
-                texts,
-                batch_size=args.batch_size,
-                concurrency=args.concurrency,
-                character_cap=args.character_cap,
-                dimensions=args.dimensions,
-            )
-            if embeddings.shape != (len(texts), args.dimensions):
-                raise RuntimeError(
-                    f"shape {embeddings.shape} != ({len(texts)}, {args.dimensions})"
-                )
-
-            temp_path = vector_path.with_suffix(vector_path.suffix + ".tmp")
-            write_bin(temp_path, embeddings, dtype="f16")
-            temp_path.rename(vector_path)
-
-            total_docs += stats["n_docs"]
-            docs_per_second = stats["n_docs"] / max(stats["embed_seconds"], 1e-3)
+            with (
+                atomic_output(vector_path) as temporary,
+                pq.ParquetFile(shard.path) as source,
+                temporary.open("wb") as output,
+            ):
+                rows = source.metadata.num_rows
+                output.write(struct.pack("<II", rows, args.dimensions))
+                nonempty = 0
+                embed_seconds = 0.0
+                for batch in source.iter_batches(
+                    columns=[args.text_column], batch_size=args.batch_size * args.concurrency
+                ):
+                    embeddings, stats = await embed_texts(
+                        client,
+                        args.url,
+                        batch.column(0).to_pylist(),
+                        batch_size=args.batch_size,
+                        concurrency=args.concurrency,
+                        character_cap=args.character_cap,
+                        dimensions=args.dimensions,
+                    )
+                    embeddings.tofile(output)
+                    nonempty += stats["n_nonempty"]
+                    embed_seconds += stats["embed_seconds"]
+            total_docs += rows
+            docs_per_second = rows / max(embed_seconds, 1e-3)
             print(
                 f"[gpu{args.gpu_id} TEI] {shard.wikiname}/{shard.stem}{suffix}: "
-                f"{stats['n_docs']} docs ({stats['n_nonempty']} non-empty) "
-                f"in {stats['embed_seconds']:.1f}s -> {docs_per_second:.0f} doc/s",
+                f"{rows} docs ({nonempty} non-empty) "
+                f"in {embed_seconds:.1f}s -> {docs_per_second:.0f} doc/s",
                 flush=True,
             )
 
     wall_seconds = time.monotonic() - started
     print(
         f"[gpu{args.gpu_id} TEI] DONE: {total_docs} docs in {wall_seconds:.0f}s "
-        f"-> {total_docs/max(wall_seconds,1):.0f} doc/s",
+        f"-> {total_docs / max(wall_seconds, 1):.0f} doc/s",
         flush=True,
     )
 
@@ -161,13 +161,9 @@ def main() -> None:
     parser.add_argument("--output", default="/home/ubuntu/wikiverse-data/embeddings")
     parser.add_argument("--gpu-id", type=int, default=0)
     parser.add_argument("--world-size", type=int, default=8)
-    parser.add_argument(
-        "--wiki", required=True, help="single language code (enwiki, dewiki, etc)"
-    )
+    parser.add_argument("--wiki", required=True, help="single language code (enwiki, dewiki, etc)")
     parser.add_argument("--url", default="http://localhost:8080/embed")
-    parser.add_argument(
-        "--batch-size", type=int, default=32, help="docs per HTTP request"
-    )
+    parser.add_argument("--batch-size", type=int, default=32, help="docs per HTTP request")
     parser.add_argument("--concurrency", type=int, default=8)
     parser.add_argument("--text-column", default="text", choices=["text", "title"])
     parser.add_argument(
@@ -193,6 +189,15 @@ def main() -> None:
         help="embedding dimensionality (1024 Qwen3/arctic, 768 nomic, 4096 e5-mistral)",
     )
     args = parser.parse_args()
+    if (
+        min(args.batch_size, args.concurrency, args.character_cap, args.dimensions, args.world_size)
+        < 1
+    ):
+        parser.error(
+            "batch size, concurrency, character cap, dimensions, and world size must be positive"
+        )
+    if not 0 <= args.gpu_id < args.world_size:
+        parser.error("GPU ID must be within the world size")
     asyncio.run(run(args))
 
 
